@@ -1,0 +1,92 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  /* pi brand: coral #e48a7a, blue #4f8eb3, yellow #eab65d; dark #22252a */
+  :root { color-scheme: light dark; --coral: #e48a7a; --blue: #4f8eb3; --yellow: #eab65d; --ink: #22252a; --muted: #6b7078; --line: rgba(0,0,0,.1); --bg: #fbfaf7; --card: #fff; }
+  @media (prefers-color-scheme: dark) { :root { --ink: #eceae6; --muted: #9aa0a8; --line: rgba(255,255,255,.12); --bg: #1d1f23; --card: #262930; } }
+  * { box-sizing: border-box; }
+  body { margin: 0; width: 360px; font: 13px/1.4 system-ui, "Segoe UI", sans-serif; color: var(--ink); background: var(--bg); }
+  header { display: flex; align-items: center; gap: 10px; padding: 12px 14px; border-bottom: 1px solid var(--line); }
+  header svg { width: 20px; height: 20px; }
+  header h1 { font-size: 14px; margin: 0; font-weight: 650; flex: 1; }
+  .status { font-size: 11px; padding: 2px 8px; border-radius: 999px; background: var(--line); color: var(--muted); }
+  .status.on { background: rgba(79,142,179,.15); color: var(--blue); }
+  main { padding: 12px 14px 14px; }
+  h2 { font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); margin: 0 0 6px; font-weight: 600; }
+  section + section { margin-top: 14px; }
+  .modes { display: flex; gap: 4px; background: var(--line); padding: 3px; border-radius: 9px; }
+  .modes button { flex: 1; border: 0; background: transparent; color: var(--ink); padding: 5px 4px; border-radius: 7px; font: inherit; font-size: 12px; cursor: pointer; }
+  .modes button.sel { background: var(--card); box-shadow: 0 1px 2px rgba(0,0,0,.15); font-weight: 600; }
+  .hint { font-size: 11px; color: var(--muted); margin-top: 5px; min-height: 15px; }
+  .current { display: flex; align-items: center; gap: 8px; padding: 8px 10px; background: var(--card); border: 1px solid var(--line); border-radius: 9px; }
+  .current .host { flex: 1; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .badge { font-size: 11px; padding: 1px 7px; border-radius: 999px; }
+  .badge.allow { background: rgba(79,142,179,.15); color: var(--blue); }
+  .badge.block { background: rgba(228,138,122,.2); color: #c4614f; }
+  .badge.none { background: var(--line); color: var(--muted); }
+  button.act { border: 0; border-radius: 7px; padding: 5px 10px; font: inherit; font-size: 12px; font-weight: 600; cursor: pointer; }
+  .allow-btn { background: var(--blue); color: #fff; }
+  .block-btn { background: var(--coral); color: var(--ink); }
+  .ghost { background: transparent; color: var(--muted); }
+  .ghost:hover { color: var(--ink); }
+  ul { list-style: none; margin: 0; padding: 0; background: var(--card); border: 1px solid var(--line); border-radius: 9px; max-height: 210px; overflow: auto; }
+  li { display: flex; align-items: center; gap: 8px; padding: 6px 6px 6px 10px; }
+  li + li { border-top: 1px solid var(--line); }
+  li .host { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  li .x { border: 0; background: transparent; color: var(--muted); cursor: pointer; font-size: 15px; line-height: 1; padding: 2px 6px; border-radius: 6px; }
+  li .x:hover { background: var(--line); color: var(--ink); }
+  li .badge { cursor: pointer; }
+  .empty { padding: 10px; color: var(--muted); text-align: center; }
+  form { display: flex; gap: 6px; margin-top: 8px; }
+  input { flex: 1; min-width: 0; padding: 6px 9px; border: 1px solid var(--line); border-radius: 7px; background: var(--card); color: var(--ink); font: inherit; }
+  input:focus, button:focus-visible { outline: 2px solid var(--blue); outline-offset: 1px; }
+  .err { color: #c4614f; font-size: 12px; margin-top: 6px; min-height: 16px; }
+  .offline { padding: 12px; background: var(--card); border: 1px dashed var(--line); border-radius: 9px; color: var(--muted); }
+  footer { font-size: 11px; color: var(--muted); padding: 0 14px 12px; word-break: break-all; }
+</style>
+</head>
+<body>
+<header>
+  <svg viewBox="0 0 4 4" shape-rendering="crispEdges"><rect x="0" y="0" width="1" height="1" fill="#e48a7a"/><rect x="1" y="0" width="1" height="1" fill="#e48a7a"/><rect x="2" y="0" width="1" height="1" fill="#e48a7a"/><rect x="0" y="1" width="1" height="1" fill="#4f8eb3"/><rect x="2" y="1" width="1" height="1" fill="#e48a7a"/><rect x="0" y="2" width="1" height="1" fill="#4f8eb3"/><rect x="1" y="2" width="1" height="1" fill="#4f8eb3"/><rect x="3" y="2" width="1" height="1" fill="#eab65d"/><rect x="0" y="3" width="1" height="1" fill="#4f8eb3"/><rect x="3" y="3" width="1" height="1" fill="#eab65d"/></svg>
+  <h1>pi in Chrome</h1>
+  <span class="status" id="status">…</span>
+</header>
+<main id="main">
+  <div class="offline" id="offline" hidden>No pi session is running. Start pi to edit site permissions (they are stored in pi's config).</div>
+  <div id="ui" hidden>
+    <section id="cur-sec" hidden>
+      <h2>This site</h2>
+      <div class="current">
+        <span class="host" id="cur-host"></span>
+        <span class="badge" id="cur-badge"></span>
+        <button class="act allow-btn" id="cur-allow">Allow</button>
+        <button class="act block-btn" id="cur-block">Block</button>
+        <button class="act ghost" id="cur-forget" title="Remove from list">Reset</button>
+      </div>
+    </section>
+    <section>
+      <h2>Unlisted sites</h2>
+      <div class="modes" id="modes">
+        <button data-mode="ask">Ask</button>
+        <button data-mode="allowlist">Allowlist only</button>
+        <button data-mode="all">Allow all</button>
+      </div>
+      <div class="hint" id="mode-hint"></div>
+    </section>
+    <section>
+      <h2>Sites</h2>
+      <ul id="list"></ul>
+      <form id="add">
+        <input id="add-site" placeholder="app.example.com or *.example.com" autocomplete="off" spellcheck="false">
+        <button class="act allow-btn" type="submit">Allow</button>
+      </form>
+      <div class="err" id="err"></div>
+    </section>
+  </div>
+</main>
+<footer id="path"></footer>
+<script src="popup.js"></script>
+</body>
+</html>

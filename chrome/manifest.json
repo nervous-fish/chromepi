@@ -1,0 +1,36 @@
+{
+  "manifest_version": 3,
+  "name": "pi in Chrome",
+  "version": "0.2.1",
+  "description": "Lets a local pi coding agent control this browser (localhost bridge).",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAlmICBvpUoURP6IiE1NrUsJAEmt/WtyAbdf4KaoKtdRxIbhhqqU8KqnEmqE5B9XJSfRICvkp99yhTloLLbfWHMqp9CdaIkoCDd2vgnFjBmoKALGqatohJbhOlndxt/bxHh8680egaG7q5NfWYEW61PGqm+XqHm3I+j4sIyEYlPB5SQY7RPUeK9um056XJDDvepZFBJWUsK/mDXlsPka09ctyea//P2nhr3Dbm0ls8lJdX5paH5SbAFRal4paTBp7Y7whjtTx0/nZCARftJP1JR9tA25YUuzzNd2wbpCCNkpVVisOOvVxJyCW+GJnBRrz+2bqrLmofAVK2MpLlSSFzUwIDAQAB",
+  "background": {
+    "service_worker": "background.js"
+  },
+  "permissions": [
+    "debugger",
+    "tabs",
+    "tabGroups",
+    "scripting",
+    "storage",
+    "alarms"
+  ],
+  "host_permissions": [
+    "<all_urls>"
+  ],
+  "action": {
+    "default_title": "pi in Chrome",
+    "default_popup": "popup.html",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "32": "icons/icon32.png"
+    }
+  },
+  "minimum_chrome_version": "121",
+  "icons": {
+    "16": "icons/icon16.png",
+    "32": "icons/icon32.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  }
+}

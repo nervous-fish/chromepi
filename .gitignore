@@ -1,0 +1,5 @@
+node_modules/
+*.gif
+*.jpg
+dev/*.png
+.DS_Store

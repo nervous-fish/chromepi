@@ -1,0 +1,40 @@
+{
+  "name": "chromepi",
+  "version": "0.2.1",
+  "description": "pi in Chrome: let the pi coding agent drive your real, logged-in Chrome with per-site permissions, a visual overlay and a Stop button",
+  "type": "module",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/nervous-fish/chromepi.git"
+  },
+  "keywords": [
+    "pi-package",
+    "pi",
+    "chrome",
+    "browser",
+    "automation",
+    "agent"
+  ],
+  "files": [
+    "index.ts",
+    "chrome",
+    "README.md",
+    "LICENSE"
+  ],
+  "dependencies": {
+    "gifenc": "^1.0.3",
+    "jpeg-js": "^0.4.4",
+    "ws": "^8.18.0"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-ai": "*",
+    "typebox": "*"
+  },
+  "pi": {
+    "extensions": [
+      "./index.ts"
+    ]
+  }
+}
