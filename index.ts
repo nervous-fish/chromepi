@@ -334,7 +334,6 @@ export default function (pi: ExtensionAPI) {
 	pi.on("session_start", async (_e, ctx) => {
 		try {
 			await bridge.start();
-			if (ctx.hasUI) ctx.ui.setStatus("pi-in-chrome", `chrome:${bridge.port}`);
 		} catch (e: any) {
 			if (ctx.hasUI) ctx.ui.notify(String(e.message), "warning");
 		}
