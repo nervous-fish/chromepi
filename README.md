@@ -22,6 +22,10 @@ Two parts:
 
 3. Start pi. The toolbar icon badge shows how many pi sessions are connected.
 
+   If no browser is running when a `chrome_*` tool is called, pi launches one (Chrome, Chromium or Brave,
+   detached) and waits for the extension to connect. Override the binary with `PI_CHROME_BIN`; disable with
+   `PI_CHROME_AUTOLAUNCH=0`.
+
 ## Site permissions
 
 pi can only act on sites you allow. Stored in `~/.pi/agent/pi-in-chrome.json`.

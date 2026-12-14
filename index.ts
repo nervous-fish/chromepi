@@ -10,6 +10,7 @@ import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, truncateHead } from "@earendil-wo
 import { StringEnum } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { execFileSync, spawn } from "node:child_process";
 import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -278,16 +279,47 @@ class Bridge {
 		this.client = undefined;
 	}
 
+	private launchedAt = 0;
+
 	async waitForClient(ms = 40000): Promise<WebSocket> {
-		const end = Date.now() + ms;
+		const start = Date.now();
+		const end = start + ms;
+		let launchNote = "";
+		let tried = false;
 		while (Date.now() < end) {
 			if (this.client && this.client.readyState === 1) return this.client;
+			// Give an already-running browser a moment to (re)connect, then start one if none is running.
+			if (!tried && Date.now() - start > 1500) {
+				tried = true;
+				launchNote = this.ensureBrowser();
+			}
 			await new Promise((r) => setTimeout(r, 200));
 		}
 		throw new Error(
-			"pi-in-chrome: Chrome extension not connected. Make sure Chrome is running with the 'pi in Chrome' extension loaded " +
-				"(chrome://extensions → Load unpacked → ~/.pi/agent/extensions/pi-in-chrome/chrome). Clicking its toolbar icon forces a reconnect.",
+			"pi-in-chrome: Chrome extension not connected. " +
+				(launchNote ? `${launchNote} ` : "") +
+				"Make sure the 'pi in Chrome' extension is loaded " +
+				"(chrome://extensions → Load unpacked → the chrome/ folder of this package). Clicking its toolbar icon forces a reconnect.",
 		);
+	}
+
+	/** Launch the browser if none is running. Returns a note for error messages ("" if nothing to say). */
+	private ensureBrowser(): string {
+		if (process.env.PI_CHROME_AUTOLAUNCH === "0") return "";
+		if (Date.now() - this.launchedAt < 60_000) return "Chrome was launched but the extension has not connected yet.";
+		if (browserRunning()) return "";
+		const bin = findBrowser();
+		if (!bin) return "No Chrome/Chromium binary found (set PI_CHROME_BIN).";
+		try {
+			const [cmd, args] = process.platform === "darwin" && bin.endsWith(".app") ? ["open", ["-a", bin]] : [bin, []];
+			const child = spawn(cmd, args as string[], { detached: true, stdio: "ignore" });
+			child.on("error", () => {});
+			child.unref();
+			this.launchedAt = Date.now();
+			return `Launched ${bin}, but the extension did not connect.`;
+		} catch (e) {
+			return `Failed to launch ${bin}: ${(e as Error).message}.`;
+		}
 	}
 
 	async call<T = any>(method: string, params: Record<string, unknown> = {}, signal?: AbortSignal): Promise<T> {
@@ -313,6 +345,51 @@ class Bridge {
 			ws.send(JSON.stringify({ id, method, params }));
 		});
 	}
+}
+
+// ------------------------------------------------------------------ browser launch
+
+const BROWSER_PROCS = ["chrome", "chromium", "chromium-browser", "google-chrome", "Google Chrome", "brave", "chrome.exe"];
+
+/** True if a (non-headless) Chrome-family browser process is running. */
+function browserRunning(): boolean {
+	try {
+		if (process.platform === "win32") {
+			return /chrome\.exe/i.test(execFileSync("tasklist", ["/FI", "IMAGENAME eq chrome.exe"], { encoding: "utf8" }));
+		}
+		const out = execFileSync("ps", ["-Ao", "comm=,args="], { encoding: "utf8" });
+		return out.split("\n").some((l) => {
+			const comm = l.trim().split(/\s+/)[0] ?? "";
+			const name = comm.split("/").pop() ?? "";
+			const isBrowser = BROWSER_PROCS.includes(name) || /Google Chrome$/.test(l.split(" --")[0] ?? "");
+			return isBrowser && !l.includes("--type=") && !l.includes("--headless");
+		});
+	} catch {
+		return false; // can't tell: assume not running
+	}
+}
+
+/** Locate a Chrome/Chromium binary. PI_CHROME_BIN wins. */
+function findBrowser(): string | undefined {
+	if (process.env.PI_CHROME_BIN) return process.env.PI_CHROME_BIN;
+	if (process.platform === "darwin") {
+		for (const app of ["Google Chrome", "Chromium", "Brave Browser"]) {
+			if (existsSync(`/Applications/${app}.app`)) return `/Applications/${app}.app`;
+		}
+		return undefined;
+	}
+	if (process.platform === "win32") {
+		const roots = [process.env["PROGRAMFILES"], process.env["PROGRAMFILES(X86)"], process.env.LOCALAPPDATA].filter(Boolean);
+		for (const r of roots) {
+			const p = join(r as string, "Google", "Chrome", "Application", "chrome.exe");
+			if (existsSync(p)) return p;
+		}
+		return undefined;
+	}
+	const names = ["google-chrome-stable", "google-chrome", "chromium", "chromium-browser", "brave", "brave-browser"];
+	const dirs = (process.env.PATH ?? "").split(":").filter(Boolean);
+	for (const n of names) for (const d of dirs) if (existsSync(join(d, n))) return join(d, n);
+	return undefined;
 }
 
 // ------------------------------------------------------------------ extension
