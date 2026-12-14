@@ -527,6 +527,26 @@ chrome.debugger.onEvent.addListener((src, method, p) => {
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+// Decode a base64 PNG, resize to (w,h) and re-encode as base64 JPEG. Runs in the service worker,
+// so the page itself is never re-laid-out for the capture.
+async function downscaleJpeg(b64png, w, h, quality) {
+  const bytes = Uint8Array.from(atob(b64png), (c) => c.charCodeAt(0));
+  const bmp = await createImageBitmap(new Blob([bytes], { type: "image/png" }));
+  try {
+    const canvas = new OffscreenCanvas(w, h);
+    const g = canvas.getContext("2d");
+    g.imageSmoothingQuality = "high";
+    g.drawImage(bmp, 0, 0, w, h);
+    const blob = await canvas.convertToBlob({ type: "image/jpeg", quality });
+    const buf = new Uint8Array(await blob.arrayBuffer());
+    let bin = "";
+    for (let i = 0; i < buf.length; i += 0x8000) bin += String.fromCharCode(...buf.subarray(i, i + 0x8000));
+    return btoa(bin);
+  } finally {
+    bmp.close();
+  }
+}
+
 async function waitForLoad(tabId, timeoutMs = 20000) {
   const end = Date.now() + timeoutMs;
   await sleep(150);
@@ -921,17 +941,20 @@ const HANDLERS = {
     }
     const m = await cdp(tabId, "Runtime.evaluate", { expression: "JSON.stringify([innerWidth, innerHeight, devicePixelRatio])", returnByValue: true });
     const [w, h, dpr] = JSON.parse(m.result.value);
-    // Capture at CSS-pixel scale (clip.scale = 1/dpr): image pixel (x,y) == click coordinate (x,y).
-    // Capped at 1568px on the long side (model image limits); then scale != 1 and we report it.
+    // Target image: CSS-pixel scale, capped at 1568px on the long side (model image limits).
+    // Image pixel (x,y) == CSS (x/s, y/s); scale is reported so clicks can be mapped back.
     const s = Math.min(1, 1568 / Math.max(w, h));
+    const imgWidth = Math.round(w * s), imgHeight = Math.round(h * s);
+    // Capture the viewport as-is (no clip/scale): a scaled clip makes Chrome re-layout the page at
+    // another size for the capture, which can leave the real window rendered at the wrong scale.
+    // Downscale afterwards, off the page, instead.
     await ov(tabId, "visible", { on: false }); // model sees the page, not our overlay
-    const { data } = await cdp(tabId, "Page.captureScreenshot", {
-      format: "jpeg",
-      quality: 70,
-      clip: { x: 0, y: 0, width: w, height: h, scale: s },
+    const { data: raw } = await cdp(tabId, "Page.captureScreenshot", {
+      format: "png",
       captureBeyondViewport: false,
     }).finally(() => ov(tabId, "visible", { on: true }));
-    const ctx = { cssWidth: w, cssHeight: h, imgWidth: Math.round(w * s), imgHeight: Math.round(h * s), scale: s, dpr };
+    const data = await downscaleJpeg(raw, imgWidth, imgHeight, 0.7);
+    const ctx = { cssWidth: w, cssHeight: h, imgWidth, imgHeight, scale: s, dpr };
     shotCtx.set(tabId, ctx);
     return { data, mimeType: "image/jpeg", ...ctx };
   },
