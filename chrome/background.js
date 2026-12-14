@@ -160,7 +160,7 @@ connectAll();
 // pointer-events:none so it never intercepts input. Colors: pi dark theme.
 
 function piOverlay(cmd, a) {
-  const VERSION = 6; // bump when overlay markup/CSS changes so open pages rebuild it
+  const VERSION = 7; // bump when overlay markup/CSS changes so open pages rebuild it
   let o = window.__piOverlay;
   if (o && o.v !== VERSION) {
     o.host.remove();
@@ -189,10 +189,13 @@ function piOverlay(cmd, a) {
       @keyframes flow { to { background-position: 150% 0; } }
       .glow { position: fixed; inset: 0; box-shadow: inset 0 0 26px 6px rgba(228,138,122,.35); animation: pulse 2.4s ease-in-out infinite; }
       @keyframes pulse { 50% { box-shadow: inset 0 0 14px 2px rgba(79,142,179,.25); } }
-      .label { position: fixed; bottom: 16px; left: 50%; transform: translateX(-50%); display: flex; align-items: center; gap: 9px;
+      /* Top, not bottom: page inputs (chat boxes, cookie banners, submit bars) live at the bottom. */
+      .label { position: fixed; top: 14px; left: 50%; transform: translateX(-50%); display: flex; align-items: center; gap: 9px;
         padding: 7px 16px 7px 11px; border-radius: 999px; background: #22252a; color: #f2f2f2; border: 1px solid rgba(255,255,255,.12);
         font: 500 13px/1.2 system-ui, -apple-system, "Segoe UI", sans-serif; box-shadow: 0 6px 20px rgba(0,0,0,.35); white-space: nowrap; }
       .wrap.on .label { pointer-events: auto; } /* only the pill takes input (Stop); the frame never does */
+      /* Standing aside for pi's own press: no input, and it must not look pressable. */
+      .wrap.on .label.aside { pointer-events: none; opacity: .35; }
       .stop { all: unset; display: flex; align-items: center; gap: 5px; margin: -3px -10px -3px 4px; padding: 4px 10px 4px 8px; border-radius: 999px;
         background: #e48a7a; color: #22252a; font: 600 12px/1 system-ui, sans-serif; cursor: pointer; }
       .stop:hover { background: #eab65d; }
@@ -228,6 +231,10 @@ function piOverlay(cmd, a) {
     wrap.innerHTML = `<div class="glow"></div><div class="frame"></div><div class="label">${logo}<span class="msg">pi is working here</span><span class="act"></span><button class="stop" title="Stop pi"><i></i>Stop</button></div>`;
     wrap.querySelector(".stop").addEventListener("click", (ev) => {
       ev.stopPropagation();
+      // CDP input is isTrusted too, so tell pi's own press apart by position: a press within 1px of
+      // the point pi is pressing is pi's, never the user's (same check as Claude in Chrome).
+      const p = window.__piOverlay?.press;
+      if (p && Math.abs(ev.clientX - p.x) <= 1 && Math.abs(ev.clientY - p.y) <= 1) return;
       wrap.classList.add("stopped");
       wrap.querySelector(".msg").textContent = "Stopping pi…";
       wrap.querySelector(".act").textContent = "";
@@ -252,6 +259,25 @@ function piOverlay(cmd, a) {
       o.wrap.classList.add("on");
       o.act.textContent = a.label ? `· ${a.label}` : "";
       return true;
+    case "aside": { // pi is about to press at (x,y): the pill must not take it
+      o.press = { x: a.x, y: a.y };
+      const label = o.wrap.querySelector(".label");
+      const r = label.getBoundingClientRect();
+      const m = 8;
+      const under = a.x >= r.left - m && a.x <= r.right + m && a.y >= r.top - m && a.y <= r.bottom + m;
+      label.classList.toggle("aside", under);
+      label.inert = under;
+      return under;
+    }
+    case "back": {
+      const label = o.wrap.querySelector(".label");
+      label.classList.remove("aside");
+      label.inert = false;
+      // keep o.press a moment: the click event can be dispatched after the CDP call returns
+      const p = o.press;
+      setTimeout(() => { if (o.press === p) o.press = undefined; }, 500);
+      return true;
+    }
     case "hide":
       o.wrap.classList.remove("on", "stopped");
       o.wrap.querySelector(".msg").textContent = "pi is working here";
@@ -769,6 +795,20 @@ async function click(tabId, x, y, button = "left", clickCount = 1, modifiers = 0
 }
 
 /**
+ * Run a mouse press at `p` with the pi pill standing aside (Claude in Chrome's
+ * hideIndicatorForToolUse/restoreIndicatorAfterToolUse): if the point is under the pill it goes
+ * inert for the press, and its Stop ignores a press at this exact point. Always restored.
+ */
+async function pressing(tabId, p, fn) {
+  await ov(tabId, "aside", { x: Math.round(p.x), y: Math.round(p.y) });
+  try {
+    return await fn();
+  } finally {
+    ov(tabId, "back");
+  }
+}
+
+/**
  * Aim at a ref, animate the cursor there, then re-aim right before pressing: if the page moved
  * during the glide (re-render, lazy load, animation), use the fresh point and snap the cursor.
  */
@@ -967,7 +1007,7 @@ const HANDLERS = {
     }
     const target = await describeAt(tabId, p.x, p.y); // what the press will land on (before the page reacts)
     ov(tabId, "click", { x: p.x, y: p.y, count: clickCount, button });
-    await click(tabId, p.x, p.y, button, clickCount, modifiers);
+    await pressing(tabId, p, () => click(tabId, p.x, p.y, button, clickCount, modifiers));
     await settle(tabId);
     return { clicked: p, target, tab: tabInfo(await chrome.tabs.get(tabId)) };
   },
@@ -987,14 +1027,16 @@ const HANDLERS = {
     const b = to.ref != null ? await nodeCenter(tabId, parseRef(to.ref)) : await toViewport(tabId, to.x, to.y, "drag end");
     await ov(tabId, "move", { x: a.x, y: a.y });
     ov(tabId, "click", { x: a.x, y: a.y });
-    await mouse(tabId, "mouseMoved", a.x, a.y);
-    await mouse(tabId, "mousePressed", a.x, a.y, { button: "left", clickCount: 1 });
-    ov(tabId, "move", { x: b.x, y: b.y, ms: 500 });
-    for (let i = 1; i <= 10; i++) {
-      await mouse(tabId, "mouseMoved", a.x + ((b.x - a.x) * i) / 10, a.y + ((b.y - a.y) * i) / 10, { button: "left" });
-      await sleep(50);
-    }
-    await mouse(tabId, "mouseReleased", b.x, b.y, { button: "left", clickCount: 1 });
+    await pressing(tabId, a, async () => {
+      await mouse(tabId, "mouseMoved", a.x, a.y);
+      await mouse(tabId, "mousePressed", a.x, a.y, { button: "left", clickCount: 1 });
+      ov(tabId, "move", { x: b.x, y: b.y, ms: 500 });
+      for (let i = 1; i <= 10; i++) {
+        await mouse(tabId, "mouseMoved", a.x + ((b.x - a.x) * i) / 10, a.y + ((b.y - a.y) * i) / 10, { button: "left" });
+        await sleep(50);
+      }
+      await mouse(tabId, "mouseReleased", b.x, b.y, { button: "left", clickCount: 1 });
+    });
     return { from: a, to: b };
   },
   async type({ tabId, ref, text }) {
