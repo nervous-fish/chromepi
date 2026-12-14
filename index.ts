@@ -8,7 +8,8 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, truncateHead } from "@earendil-works/pi-coding-agent";
 import { StringEnum } from "@earendil-works/pi-ai";
-import { Type } from "typebox";
+import { type Static, type TSchema, Type } from "typebox";
+import { Value } from "typebox/value";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { execFileSync, spawn } from "node:child_process";
 import { createRequire } from "node:module";
@@ -489,10 +490,44 @@ export default function (pi: ExtensionAPI) {
 		return ` (hit ${t.kind}${name ? ` "${name}"` : ` <${t.tag}>`}${t.href ? ` → ${t.href}` : ""})`;
 	};
 
+	// ---------------------------------------------------------------- browser tools
+	// Same model as Claude in Chrome: the browser is one shared, stateful device, so actions run one
+	// at a time in the order the model wrote them (their `computer` tool), never concurrently. pi runs
+	// sibling tool calls in parallel by default, which let `type` + `key Enter` from one message race
+	// (Enter landed before the text: nothing sent, text left in the box). Every chrome_* tool is
+	// registered through browserTool(), which marks it sequential and makes it available to
+	// chrome_batch (their `browser_batch`): a known click→type→Enter sequence in one round trip.
+	type ToolResult = { isError?: boolean; content: ({ type: "text"; text: string } | { type: "image"; data: string; mimeType: string })[]; details: any };
+	interface BrowserTool<T extends TSchema> {
+		name: string;
+		label: string;
+		description: string;
+		parameters: T;
+		promptSnippet?: string;
+		promptGuidelines?: string[];
+		/** Not allowed inside chrome_batch (e.g. needs its own turn). */
+		standaloneOnly?: boolean;
+		run(p: Static<T>, signal: AbortSignal | undefined, ctx: ExtensionContext): Promise<ToolResult>;
+	}
+	const browserTools = new Map<string, BrowserTool<any>>();
+	function browserTool<T extends TSchema>(def: BrowserTool<T>) {
+		browserTools.set(def.name, def);
+		pi.registerTool({
+			name: def.name,
+			label: def.label,
+			description: def.description,
+			parameters: def.parameters,
+			promptSnippet: def.promptSnippet,
+			promptGuidelines: def.promptGuidelines,
+			executionMode: "sequential",
+			execute: (_id, p, signal, _u, ctx) => def.run(p as Static<T>, signal, ctx),
+		});
+	}
+
 	const tabIdParam = Type.Optional(Type.Number({ description: "Tab id (from chrome_tabs). Defaults to the tab pi last used, else the active tab." }));
 	const refParam = (what: string) => Type.Optional(Type.String({ description: `Element ref from chrome_read_page/chrome_find (e.g. "e123") ${what}` }));
 
-	pi.registerTool({
+	browserTool({
 		name: "chrome_tabs",
 		label: "Chrome tabs",
 		description:
@@ -508,13 +543,14 @@ export default function (pi: ExtensionAPI) {
 			"Check what chrome_click reports it hit; if it is not the intended element, re-read the page instead of continuing.",
 			"If a chrome_* result says a JavaScript dialog is open, decide with chrome_dialog; never accept destructive confirms the user did not ask for.",
 			"If a chrome_* tool says the user pressed Stop, stop using the browser and wait for the user.",
+			"When you can predict two or more browser steps (click a field → type → press Enter, form fills), use chrome_batch: one call, run in order, stops at the first error.",
 		],
 		parameters: Type.Object({
 			action: StringEnum(["list", "create", "select", "close"] as const),
 			tabId: Type.Optional(Type.Number()),
 			url: Type.Optional(Type.String({ description: "For create: URL to open" })),
 		}),
-		async execute(_id, p, signal, _u, ctx) {
+		async run(p, signal, ctx) {
 			if (p.action === "list") {
 				const tabs = await bridge.call<TabInfo[]>("tabs_list", {}, signal);
 				const lines = tabs.map((t) => `${t.tabId === currentTabId ? "*" : " "} ${t.tabId}${t.active ? " (active)" : ""}  ${t.title}  —  ${t.url}`);
@@ -541,12 +577,12 @@ export default function (pi: ExtensionAPI) {
 		},
 	});
 
-	pi.registerTool({
+	browserTool({
 		name: "chrome_navigate",
 		label: "Chrome navigate",
 		description: 'Navigate the current tab to a URL, or "back" / "forward" / "reload". Waits for load.',
 		parameters: Type.Object({ url: Type.String(), tabId: tabIdParam }),
-		async execute(_id, p, signal, _u, ctx) {
+		async run(p, signal, ctx) {
 			const special = ["back", "forward", "reload"].includes(p.url);
 			let url = p.url;
 			if (!special && !/^[a-z][a-z0-9+.-]*:/i.test(url)) url = `https://${url}`;
@@ -561,25 +597,25 @@ export default function (pi: ExtensionAPI) {
 		},
 	});
 
-	pi.registerTool({
+	browserTool({
 		name: "chrome_read_page",
 		label: "Chrome read page",
 		description:
 			'Accessibility-tree snapshot of the current tab. Interactive elements carry [ref=eN] usable by click/type/form_input/scroll; role-less controls (icon toggles, custom widgets) appear as `clickable \"hint\" [ref=eN]`. Refs can go stale after the page re-renders: re-read before acting if a click reports the element is gone. filter="interactive" returns only controls and headings (much smaller).',
 		parameters: Type.Object({ tabId: tabIdParam, filter: Type.Optional(StringEnum(["all", "interactive"] as const)) }),
-		async execute(_id, p, signal, _u, ctx) {
+		async run(p, signal, ctx) {
 			const tab = await target(ctx, p.tabId, "read the page", signal);
 			const r = await bridge.call<{ tab: TabInfo; lines: string[] }>("read_page", { tabId: tab.tabId, filter: p.filter ?? "all" }, signal);
 			return text(truncated(`Tab ${r.tab.tabId}: ${r.tab.title} — ${r.tab.url}\n${r.lines.join("\n")}`), { url: r.tab.url, lines: r.lines.length });
 		},
 	});
 
-	pi.registerTool({
+	browserTool({
 		name: "chrome_find",
 		label: "Chrome find",
 		description: "Find elements in the current tab's accessibility snapshot whose role/name/value contains all given words (case-insensitive). Returns matching lines with refs.",
 		parameters: Type.Object({ query: Type.String(), tabId: tabIdParam }),
-		async execute(_id, p, signal, _u, ctx) {
+		async run(p, signal, ctx) {
 			const tab = await target(ctx, p.tabId, "read the page", signal);
 			const r = await bridge.call<{ lines: string[] }>("read_page", { tabId: tab.tabId, filter: "all" }, signal);
 			const words = p.query.toLowerCase().split(/\s+/).filter(Boolean);
@@ -588,25 +624,25 @@ export default function (pi: ExtensionAPI) {
 		},
 	});
 
-	pi.registerTool({
+	browserTool({
 		name: "chrome_get_text",
 		label: "Chrome page text",
 		description: "Readable text content of the current tab (main/article element, else body).",
 		parameters: Type.Object({ tabId: tabIdParam }),
-		async execute(_id, p, signal, _u, ctx) {
+		async run(p, signal, ctx) {
 			const tab = await target(ctx, p.tabId, "read the page", signal);
 			const r = await bridge.call<{ title: string; url: string; text: string }>("page_text", { tabId: tab.tabId }, signal);
 			return text(truncated(`${r.title} — ${r.url}\n\n${r.text}`), { url: r.url });
 		},
 	});
 
-	pi.registerTool({
+	browserTool({
 		name: "chrome_screenshot",
 		label: "Chrome screenshot",
 		description:
 			"Screenshot of the current tab's viewport. Activates the tab. x/y passed to chrome_click/hover/drag/scroll are pixel coordinates in the latest screenshot image (no conversion needed); points outside it are rejected.",
 		parameters: Type.Object({ tabId: tabIdParam }),
-		async execute(_id, p, signal, _u, ctx) {
+		async run(p, signal, ctx) {
 			const tab = await target(ctx, p.tabId, "take a screenshot", signal);
 			const r = await bridge.call<{ data: string; mimeType: string; imgWidth: number; imgHeight: number; scale: number }>("screenshot", { tabId: tab.tabId }, signal);
 			return {
@@ -619,7 +655,7 @@ export default function (pi: ExtensionAPI) {
 		},
 	});
 
-	pi.registerTool({
+	browserTool({
 		name: "chrome_click",
 		label: "Chrome click",
 		description: "Click an element (by ref) or viewport CSS coordinates using real mouse events. Supports right/middle click, double click and modifiers.",
@@ -632,10 +668,10 @@ export default function (pi: ExtensionAPI) {
 			modifiers: Type.Optional(Type.Array(StringEnum(["alt", "ctrl", "meta", "shift"] as const))),
 			tabId: tabIdParam,
 		}),
-		async execute(_id, p, signal, _u, ctx) {
+		async run(p, signal, ctx) {
 			if (p.ref == null && (p.x == null || p.y == null)) throw new Error("Provide ref or x+y");
 			const tab = await target(ctx, p.tabId, "click", signal);
-			const mods = (p.modifiers ?? []).reduce((m, k) => m | ({ alt: 1, ctrl: 2, meta: 4, shift: 8 } as const)[k], 0);
+			const mods = ((p.modifiers ?? []) as ("alt" | "ctrl" | "meta" | "shift")[]).reduce((m: number, k) => m | { alt: 1, ctrl: 2, meta: 4, shift: 8 }[k], 0);
 			const r = await bridge.call("click", { tabId: tab.tabId, ref: p.ref, x: p.x, y: p.y, button: p.button, clickCount: p.clickCount, modifiers: mods }, signal);
 			if (r.interrupted) return text(`Clicked ${p.ref ?? `(${p.x},${p.y})`}${dialogText(r.dialog)}`, r);
 			const moved = r.tab.url !== tab.url ? ` → now at ${r.tab.url}` : "";
@@ -645,19 +681,19 @@ export default function (pi: ExtensionAPI) {
 		},
 	});
 
-	pi.registerTool({
+	browserTool({
 		name: "chrome_hover",
 		label: "Chrome hover",
 		description: "Move the mouse over an element (ref) or coordinates.",
 		parameters: Type.Object({ ref: refParam("to hover"), x: Type.Optional(Type.Number()), y: Type.Optional(Type.Number()), tabId: tabIdParam }),
-		async execute(_id, p, signal, _u, ctx) {
+		async run(p, signal, ctx) {
 			const tab = await target(ctx, p.tabId, "hover", signal);
 			const r = await bridge.call("hover", { tabId: tab.tabId, ref: p.ref, x: p.x, y: p.y }, signal);
 			return text(`Hovered${targetText(r.target)}${dialogText(r.dialog)}`, r);
 		},
 	});
 
-	pi.registerTool({
+	browserTool({
 		name: "chrome_drag",
 		label: "Chrome drag",
 		description: "Drag from one element/point to another.",
@@ -666,18 +702,18 @@ export default function (pi: ExtensionAPI) {
 			to: Type.Object({ ref: Type.Optional(Type.String()), x: Type.Optional(Type.Number()), y: Type.Optional(Type.Number()) }),
 			tabId: tabIdParam,
 		}),
-		async execute(_id, p, signal, _u, ctx) {
+		async run(p, signal, ctx) {
 			const tab = await target(ctx, p.tabId, "drag", signal);
 			return text(`Dragged`, await bridge.call("drag", { tabId: tab.tabId, from: p.from, to: p.to }, signal));
 		},
 	});
 
-	pi.registerTool({
+	browserTool({
 		name: "chrome_type",
 		label: "Chrome type",
 		description: "Type text. If ref is given, focuses that element first; otherwise types into the focused element. Does not clear existing text (use chrome_form_input to set a value, or chrome_key ctrl+a first).",
 		parameters: Type.Object({ text: Type.String(), ref: refParam("to focus first"), tabId: tabIdParam }),
-		async execute(_id, p, signal, _u, ctx) {
+		async run(p, signal, ctx) {
 			const tab = await target(ctx, p.tabId, "type", signal);
 			const r = await bridge.call("type", { tabId: tab.tabId, ref: p.ref, text: p.text }, signal);
 			await capture(tab.tabId, "type");
@@ -685,12 +721,12 @@ export default function (pi: ExtensionAPI) {
 		},
 	});
 
-	pi.registerTool({
+	browserTool({
 		name: "chrome_key",
 		label: "Chrome key",
 		description: 'Press keys. Space-separated sequence of keys/combos, e.g. "Enter", "ctrl+a Backspace", "shift+Tab", "ArrowDown ArrowDown Enter".',
 		parameters: Type.Object({ keys: Type.String(), repeat: Type.Optional(Type.Number()), tabId: tabIdParam }),
-		async execute(_id, p, signal, _u, ctx) {
+		async run(p, signal, ctx) {
 			const tab = await target(ctx, p.tabId, "press keys", signal);
 			const r = await bridge.call("key", { tabId: tab.tabId, keys: p.keys, repeat: p.repeat }, signal);
 			await capture(tab.tabId, `key ${p.keys}`);
@@ -698,7 +734,7 @@ export default function (pi: ExtensionAPI) {
 		},
 	});
 
-	pi.registerTool({
+	browserTool({
 		name: "chrome_scroll",
 		label: "Chrome scroll",
 		description: "Scroll an element into view (ref), or scroll the page/at coordinates in a direction (amount = ticks of ~100px).",
@@ -710,7 +746,7 @@ export default function (pi: ExtensionAPI) {
 			y: Type.Optional(Type.Number()),
 			tabId: tabIdParam,
 		}),
-		async execute(_id, p, signal, _u, ctx) {
+		async run(p, signal, ctx) {
 			const tab = await target(ctx, p.tabId, "scroll", signal);
 			const r = await bridge.call("scroll", { tabId: tab.tabId, ...p }, signal);
 			await capture(tab.tabId, "scroll");
@@ -718,12 +754,12 @@ export default function (pi: ExtensionAPI) {
 		},
 	});
 
-	pi.registerTool({
+	browserTool({
 		name: "chrome_form_input",
 		label: "Chrome form input",
 		description: "Set the value of a form field by ref: text inputs/textareas (replaces content), selects (option value or visible text), checkboxes/radios (true/false). Fires input/change events.",
 		parameters: Type.Object({ ref: Type.String(), value: Type.Union([Type.String(), Type.Boolean(), Type.Number()]), tabId: tabIdParam }),
-		async execute(_id, p, signal, _u, ctx) {
+		async run(p, signal, ctx) {
 			const tab = await target(ctx, p.tabId, "fill a form", signal);
 			const r = await bridge.call("form_input", { tabId: tab.tabId, ref: p.ref, value: p.value }, signal);
 			await capture(tab.tabId, "form_input");
@@ -732,12 +768,12 @@ export default function (pi: ExtensionAPI) {
 		},
 	});
 
-	pi.registerTool({
+	browserTool({
 		name: "chrome_javascript",
 		label: "Chrome JavaScript",
 		description: "Evaluate JavaScript in the current tab's page context (top-level await allowed). Returns the JSON-serializable result of the last expression.",
 		parameters: Type.Object({ code: Type.String(), tabId: tabIdParam }),
-		async execute(_id, p, signal, _u, ctx) {
+		async run(p, signal, ctx) {
 			const tab = await target(ctx, p.tabId, "run JavaScript", signal);
 			const r = await bridge.call<{ type: string; value: unknown }>("javascript", { tabId: tab.tabId, code: p.code }, signal);
 			const v = typeof r.value === "string" ? r.value : JSON.stringify(r.value, null, 2);
@@ -745,12 +781,12 @@ export default function (pi: ExtensionAPI) {
 		},
 	});
 
-	pi.registerTool({
+	browserTool({
 		name: "chrome_console",
 		label: "Chrome console",
 		description: "Console messages and uncaught exceptions captured for the tab since pi attached (attaching starts capture; reload to capture page-load messages). Optional pattern (regex) filter.",
 		parameters: Type.Object({ pattern: Type.Optional(Type.String()), onlyErrors: Type.Optional(Type.Boolean()), clear: Type.Optional(Type.Boolean()), tabId: tabIdParam }),
-		async execute(_id, p, signal, _u, ctx) {
+		async run(p, signal, ctx) {
 			const tab = await target(ctx, p.tabId, "read the console", signal);
 			let logs = await bridge.call<{ level: string; text: string; url: string; ts: number }[]>("console_read", { tabId: tab.tabId, clear: p.clear }, signal);
 			if (p.onlyErrors) logs = logs.filter((l) => ["error", "exception", "assert"].includes(l.level));
@@ -763,12 +799,12 @@ export default function (pi: ExtensionAPI) {
 		},
 	});
 
-	pi.registerTool({
+	browserTool({
 		name: "chrome_network",
 		label: "Chrome network",
 		description: "Network requests captured for the tab since pi attached (reload to capture page load). Optional urlPattern regex. Set requestId to fetch one response body.",
 		parameters: Type.Object({ urlPattern: Type.Optional(Type.String()), requestId: Type.Optional(Type.String()), clear: Type.Optional(Type.Boolean()), tabId: tabIdParam }),
-		async execute(_id, p, signal, _u, ctx) {
+		async run(p, signal, ctx) {
 			const tab = await target(ctx, p.tabId, "read network traffic", signal);
 			if (p.requestId) {
 				const b = await bridge.call<{ body: string; base64Encoded: boolean }>("network_body", { tabId: tab.tabId, requestId: p.requestId }, signal);
@@ -784,7 +820,7 @@ export default function (pi: ExtensionAPI) {
 		},
 	});
 
-	pi.registerTool({
+	browserTool({
 		name: "chrome_dialog",
 		label: "Chrome dialog",
 		description:
@@ -794,7 +830,7 @@ export default function (pi: ExtensionAPI) {
 			promptText: Type.Optional(Type.String()),
 			tabId: tabIdParam,
 		}),
-		async execute(_id, p, signal, _u, ctx) {
+		async run(p, signal, ctx) {
 			const id = p.tabId ?? currentTabId;
 			if (id == null) throw new Error("No current tab");
 			const info = await bridge.call<TabInfo>("tab_info", { tabId: id }, signal);
@@ -808,24 +844,24 @@ export default function (pi: ExtensionAPI) {
 		},
 	});
 
-	pi.registerTool({
+	browserTool({
 		name: "chrome_resize",
 		label: "Chrome resize",
 		description: "Resize the browser window containing the current tab.",
 		parameters: Type.Object({ width: Type.Number(), height: Type.Number(), tabId: tabIdParam }),
-		async execute(_id, p, signal, _u, ctx) {
+		async run(p, signal, ctx) {
 			const tab = await target(ctx, p.tabId, "resize the window", signal);
 			await bridge.call("resize", { tabId: tab.tabId, width: p.width, height: p.height }, signal);
 			return text(`Resized to ${p.width}x${p.height}`);
 		},
 	});
 
-	pi.registerTool({
+	browserTool({
 		name: "chrome_upload",
 		label: "Chrome upload",
 		description: "Set files on an <input type=file> element (by ref). Paths must be absolute local paths.",
 		parameters: Type.Object({ ref: Type.String(), files: Type.Array(Type.String()), tabId: tabIdParam }),
-		async execute(_id, p, signal, _u, ctx) {
+		async run(p, signal, ctx) {
 			const tab = await target(ctx, p.tabId, "upload files", signal);
 			if (ctx.hasUI && !(await ctx.ui.confirm("Upload files to " + hostOf(tab.url), p.files.join("\n")))) throw new Error("User declined upload");
 			await bridge.call("upload", { tabId: tab.tabId, ref: p.ref, files: p.files }, signal);
@@ -833,7 +869,7 @@ export default function (pi: ExtensionAPI) {
 		},
 	});
 
-	pi.registerTool({
+	browserTool({
 		name: "chrome_gif",
 		label: "Chrome GIF",
 		description:
@@ -844,7 +880,7 @@ export default function (pi: ExtensionAPI) {
 			frameDelayMs: Type.Optional(Type.Number({ description: "Delay per frame on stop (default 900)" })),
 			tabId: tabIdParam,
 		}),
-		async execute(_id, p, signal, _u, ctx) {
+		async run(p, signal, ctx) {
 			if (p.action === "status") return text(recording ? `Recording "${recording.name}": ${recording.frames.length} frames` : "Not recording");
 			if (p.action === "start") {
 				const tab = await target(ctx, p.tabId, "record", signal);
@@ -862,6 +898,51 @@ export default function (pi: ExtensionAPI) {
 			const file = join(GIF_DIR, `${rec.name}.gif`);
 			writeFileSync(file, encodeGif(rec.frames, p.frameDelayMs ?? 900));
 			return text(`Saved GIF (${rec.frames.length} frames) to ${file}`, { file, frames: rec.frames.length });
+		},
+	});
+
+	browserTool({
+		name: "chrome_batch",
+		label: "Chrome batch",
+		description:
+			'Run a sequence of chrome_* tool calls in ONE round trip. Each item is {tool, args} where args is exactly what you would pass to that tool on its own. Actions run SEQUENTIALLY in order and stop at the first error (the rest are not run). Each item gets its own site-permission check. Results (text and screenshots) come back in order. Coordinates refer to the screenshot taken before this call. Example: [{"tool":"chrome_click","args":{"ref":"e50"}},{"tool":"chrome_type","args":{"text":"hello"}},{"tool":"chrome_key","args":{"keys":"Enter"}},{"tool":"chrome_screenshot","args":{}}]',
+		parameters: Type.Object({
+			actions: Type.Array(
+				Type.Object({
+					tool: Type.String({ description: "chrome_* tool name, e.g. chrome_click (chrome_batch cannot be nested)" }),
+					args: Type.Record(Type.String(), Type.Unknown(), { description: "That tool's arguments" }),
+				}),
+				{ minItems: 1 },
+			),
+		}),
+		async run(p, signal, ctx) {
+			const label = (i: number) => `actions[${i}] ${p.actions[i].tool}`;
+			// Validate everything first: a typo in step 3 must not leave steps 1-2 half-done.
+			for (const [i, a] of p.actions.entries()) {
+				const t = browserTools.get(a.tool);
+				if (!t || a.tool === "chrome_batch") throw new Error(`${label(i)}: unknown or not batchable. Nothing was run. Tools: ${[...browserTools.keys()].filter((n) => n !== "chrome_batch").join(", ")}`);
+				if (t.standaloneOnly) throw new Error(`${label(i)} must be called on its own. Nothing was run.`);
+				if (!Value.Check(t.parameters, a.args)) {
+					const e = [...Value.Errors(t.parameters, a.args)][0] as any;
+					throw new Error(`${label(i)}: invalid args (${e?.instancePath || "/"} ${e?.message ?? ""}). Nothing was run.`);
+				}
+			}
+			const content: ToolResult["content"] = [];
+			for (const [i, a] of p.actions.entries()) {
+				if (signal?.aborted) throw new Error("aborted");
+				try {
+					const r = await browserTools.get(a.tool)!.run(a.args, signal, ctx);
+					for (const c of r.content) content.push(c.type === "text" ? { type: "text", text: `[${i}] ${a.tool}: ${c.text}` } : c);
+				} catch (e: any) {
+					const left = p.actions.length - i - 1;
+					content.push({
+						type: "text",
+						text: `[${i}] ${a.tool} FAILED: ${e?.message ?? e}\nStopped: ${left ? `the ${left} action(s) after it were` : "nothing else was"} not run. Actions before it DID run; do not repeat them.`,
+					});
+					return { content, details: { failedAt: i }, isError: true };
+				}
+			}
+			return { content, details: { ran: p.actions.length } };
 		},
 	});
 
